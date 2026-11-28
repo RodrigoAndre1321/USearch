@@ -1736,10 +1736,11 @@ struct index_search_config_t {
 
     /// @brief Brute-forces exhaustive search over all entries in the index.
     bool exact = false;
-    /// @brief variable utilizada para indicar si se debe usar ABS en la busqueda
     bool use_ABS = false;
-    /// @brief variable gamma segun el paper de ABS para controlar el umbral adaptivo de busqueda
     double gamma = 0.0;
+    bool usar_rescue = false;
+    std::size_t rescue_maximoNA= 0;
+    std::size_t rescue_capacidad = 0;
 };
 
 struct index_cluster_config_t {
@@ -2413,6 +2414,7 @@ class index_gt {
     using candidates_allocator_t = typename dynamic_allocator_traits_t::template rebind_alloc<candidate_t>;
     using top_candidates_t = sorted_buffer_gt<candidate_t, std::less<candidate_t>, candidates_allocator_t>;
     using next_candidates_t = max_heap_gt<candidate_t, std::less<candidate_t>, candidates_allocator_t>;
+    using rescue_candidatos_t = sorted_buffer_gt<candidate_t, std::less<candidate_t>, candidates_allocator_t>;
 
     /**
      *  @brief  A loosely-structured handle for every node. One such node is created for every member.
@@ -2512,6 +2514,7 @@ class index_gt {
         top_candidates_t top_candidates{};
         top_candidates_t top_for_refine{};
         next_candidates_t next_candidates{};
+        rescue_candidatos_t rescue_candidatos{};
         visits_hash_set_t visits{};
         splitmix64_t level_generator{};
         std::size_t iteration_cycles{};
@@ -3469,36 +3472,21 @@ class index_gt {
         typename predicate_at = dummy_predicate_t, //
         typename prefetch_at = dummy_prefetch_t    //
         >
-    search_result_t search(                        //
-        value_at&& query,                          //
-        std::size_t wanted,                        //
-        metric_at&& metric,                        //
-        index_search_config_t config = {},         //
-        predicate_at&& predicate = predicate_at{}, //
-        prefetch_at&& prefetch = prefetch_at{}) const usearch_noexcept_m {
-
-        // Someone is gonna fuzz this, so let's make sure we cover the basics
+    search_result_t search(value_at&& query,std::size_t wanted, metric_at&& metric,index_search_config_t config = {}, predicate_at&& predicate = predicate_at{}, prefetch_at&& prefetch = prefetch_at{}) const usearch_noexcept_m {
         if (!wanted)
             return search_result_t{};
-
-        // Expansion factor set to zero is equivalent to the default value
         if (!config.expansion)
             config.expansion = default_expansion_search();
-
-        // Using references is cleaner, but would result in UBSan false positives
         context_t* context_ptr = contexts_.data() ? contexts_.data() + config.thread : nullptr;
         top_candidates_t* top_ptr = context_ptr ? &context_ptr->top_candidates : nullptr;
         search_result_t result{*this, top_ptr};
         if (!nodes_count_.load(std::memory_order_relaxed))
             return result;
-
         usearch_assert_m(contexts_.size() > config.thread, "Thread index out of bounds");
         context_t& context = *context_ptr;
         top_candidates_t& top = *top_ptr;
-        // Go down the level, tracking only the closest match
         result.computed_distances = context.computed_distances;
         result.visited_members = context.iteration_cycles;
-
         if (config.exact) {
             if (!top.reserve(wanted))
                 return result.failed("Out of memory!");
@@ -3506,7 +3494,7 @@ class index_gt {
         }
         else
         {
-            if(config.use_ABS){
+            if(config.use_ABS || config.usar_rescue){
                 double factor = (config.gamma + 1.0) * (config.gamma + 1.0);
                 if (!std::isfinite(config.gamma) || config.gamma < 0.0 || !std::isfinite(factor) ) {
                     return result.failed("Error en la configuracion de Gamma");
@@ -3518,7 +3506,7 @@ class index_gt {
 
             if (!next.reserve(expansion))
                 return result.failed("Out of memory!");
-            if(config.use_ABS){
+            if(config.use_ABS || config.usar_rescue){
                 if(!top.reserve(wanted)){
                     return result.failed("Out of memory!");
                 }
@@ -3526,16 +3514,23 @@ class index_gt {
             else {
                 if (!top.reserve(expansion)) return result.failed("Out of memory!");
             }
-
-            compressed_slot_t closest_slot = search_for_one_(
-                query, metric, prefetch, static_cast<compressed_slot_t>(entry_slot_), max_level_, 0, context);
-            if(config.use_ABS){
-                //verificacion si gamma es valido
-                if(!search_to_find_in_base_ABS_(query, metric, predicate, prefetch, closest_slot, wanted, config.gamma, context)){
-                    return result.failed("Fallo en la busqueda ABS, insufficient memory");
+            if (config.usar_rescue) {
+                context.rescue_candidatos.clear();
+                if (!context.rescue_candidatos.reserve(config.rescue_capacidad)) {
+                    return result.failed("No se pudo reservar memoria para Rescue");
                 }
             }
-            // For bottom layer we need a more optimized procedure
+            compressed_slot_t closest_slot = search_for_one_(query, metric, prefetch, static_cast<compressed_slot_t>(entry_slot_), max_level_, 0, context);
+            if (config.usar_rescue){
+                if(!search_to_find_in_base_ABS_Rescue(query, metric, predicate, prefetch,closest_slot, wanted, config.gamma, config.rescue_capacidad, config.rescue_maximoNA, context)){
+                    return result.failed("Fallo en la busqueda ABS Rescue, memoria insuficiente");
+                }
+            }
+            else if(config.use_ABS){
+                if(!search_to_find_in_base_ABS_(query, metric, predicate, prefetch, closest_slot, wanted, config.gamma, context)){
+                    return result.failed("Fallo en la busqueda ABS, memoria insuficiente");
+                }
+            }
             else {
                 if (!search_to_find_in_base_(query, metric, predicate, prefetch, closest_slot, expansion, context))
                     return result.failed("Out of memory!");
@@ -3545,7 +3540,7 @@ class index_gt {
         top.sort_ascending();
         top.shrink(wanted);
 
-        // Normalize stats
+        // Normalizar stats
         result.computed_distances = context.computed_distances - result.computed_distances;
         result.visited_members = context.iteration_cycles - result.visited_members;
         result.count = top.size();
@@ -4814,7 +4809,6 @@ class index_gt {
 
         return true;
     }
-    //  Mi nueva funcion de encontrar en la capa base pero ahora con ABS
     template <typename value_at,typename metric_at,typename predicate_at,typename prefetch_at>
     bool search_to_find_in_base_ABS_(                                                              
         value_at&& query, metric_at&& metric, predicate_at&& predicate, prefetch_at&& prefetch, 
@@ -4891,7 +4885,130 @@ class index_gt {
             }
             return true;
         }
+    void guardar_rescue(candidate_t candidato, rescue_candidatos_t& rescue, std::size_t capacidad) const noexcept{
+        if(capacidad == 0) return;
+        rescue.insert({candidato.distance, candidato.slot}, capacidad);
+        usearch_assert_m( rescue.size() <= capacidad,"Rescue excedio su capacidad" );
+    }
+    candidate_t extraer_mejor(rescue_candidatos_t& rescue) const noexcept {
+        candidate_t mejor = rescue.data()[0];
+        for(std::size_t i = 0; i + 1 < rescue.size() ;i++ ){
+            rescue.data()[i] = rescue.data()[i+1];
+        }
+        rescue.shrink(rescue.size() - 1 );
+        return mejor;
+    }
+    template <typename value_at,typename metric_at,typename predicate_at,typename prefetch_at>
+    bool search_to_find_in_base_ABS_Rescue(                                                              
+        value_at&& query, metric_at&& metric, predicate_at&& predicate, prefetch_at&& prefetch,compressed_slot_t start_slot,
+        std::size_t k, double gamma, std::size_t rescue_capacidad, std::size_t rescue_maximoNA,context_t& context) const usearch_noexcept_m 
+        {
+            if(k == 0 || !std::isfinite(gamma) || gamma < 0.0){
+                return false;
+            }
+            double factor_adaptativo = (1.0+gamma) *(1.0+gamma);
+            if(!std::isfinite(factor_adaptativo)){
+                return false;
+            }
+            visits_hash_set_t& visits = context.visits;
+            next_candidates_t& next = context.next_candidates; // pop min, push
+            top_candidates_t& top = context.top_candidates;    // pop max, push
+            rescue_candidatos_t& rescue = context.rescue_candidatos;
+            std::size_t const top_limit = k;
+            rescue.clear();
+            visits.clear();
+            next.clear();
+            top.clear();
+            if (!visits.reserve(config_.connectivity_base + 1u)){
+                return false;
+            }
+            if(!next.reserve(1)) return false;
+            if(!top.reserve(k)) return false;
+            if(!is_dummy<prefetch_at>()) prefetch(citerator_at(start_slot), citerator_at(start_slot) + 1);
+            distance_t distancia = context.measure(query, citerator_at(start_slot), metric);
+            next.insert_reserved({-distancia, start_slot});
+            visits.set(start_slot);
+            if (is_dummy<predicate_at>() || predicate(member_cref_t{node_at_(start_slot).ckey(), start_slot})) {
+                top.insert_reserved({distancia, start_slot});
+            }
+            while(!next.empty())
+            {
+                candidate_t candidato = next.top();
+                distance_t distancia_candidato = -candidato.distance;
+                if( top.size() == k )
+                {
+                    distance_t distancia_K = top.top().distance;
+                    double umbral = factor_adaptativo * distancia_K;
+                    if(static_cast<double>(distancia_candidato) > umbral) break;
+                }
+                next.pop();
+                context.iteration_cycles++;
+                neighbors_ref_t candidate_neighbors = neighbors_base_(node_at_(candidato.slot));
+                if (!is_dummy<prefetch_at>()) {
+                    candidates_range_t missing_candidates{*this, candidate_neighbors, visits};
+                    prefetch(missing_candidates.begin(), missing_candidates.end());
+                }
+                // Assume the worst-case when reserving memory
+                if (!visits.reserve(visits.size() + candidate_neighbors.size())){
+                    return false;
+                }
+                for (compressed_slot_t successor_slot : candidate_neighbors) 
+                {
 
+                    if (visits.set(successor_slot)) continue;
+                    distance_t sucesor_distancia = context.measure(query, citerator_at(successor_slot), metric);
+                    bool sePuede = top.size() < k;
+                    if(!sePuede){
+                        distance_t distancia_K = top.top().distance;
+                        double umbral = factor_adaptativo * distancia_K;
+                        sePuede = static_cast<double>(sucesor_distancia) <= umbral;
+                    }
+                    if(sePuede)
+                    {
+                        if(!next.insert({-sucesor_distancia, successor_slot})){
+                            return false;
+                        }
+                        if (is_dummy<predicate_at>() || predicate(member_cref_t{node_at_(successor_slot).ckey(), successor_slot})) {
+                            top.insert({sucesor_distancia, successor_slot}, top_limit);
+                        }
+                    }
+                    else{
+                        candidate_t candidato_posible = {sucesor_distancia, successor_slot};
+                        guardar_rescue(candidato_posible,rescue, rescue_capacidad);
+                    }
+                }
+            }
+            std::size_t contador_expansiones = 0;
+            while(!rescue.empty() && contador_expansiones< rescue_maximoNA){
+                candidate_t candidato = extraer_mejor(rescue);
+                usearch_assert_m( rescue.size() <= rescue_capacidad, "Rescue excedio su capacidad");
+                contador_expansiones++;
+                context.iteration_cycles++;
+                neighbors_ref_t vecinos = neighbors_base_(node_at_(candidato.slot));
+                if(!is_dummy<prefetch_at>()){
+                    candidates_range_t missing_candidates{*this, vecinos, visits};
+                    prefetch(missing_candidates.begin(), missing_candidates.end());
+                }
+                if(!visits.reserve(visits.size() + vecinos.size())){
+                    return false;
+                }
+                for(compressed_slot_t vecino : vecinos){
+                    if(visits.set(vecino)) continue;
+                    distance_t distancia_vecino = context.measure(query, citerator_at(vecino), metric);
+                    if (is_dummy<predicate_at>() || predicate(member_cref_t{node_at_(vecino).ckey(), vecino})) {
+                        if(top.size() < k){
+                            top.insert({distancia_vecino, vecino}, top_limit);
+                        }
+                        else if(distancia_vecino < top.top().distance){
+                            top.insert({distancia_vecino, vecino}, top_limit);
+                        }
+                    }
+                    candidate_t nuevo = {distancia_vecino, vecino};
+                    guardar_rescue(nuevo,rescue, rescue_capacidad);
+                }
+            }
+            return true;
+        }
     /**
      *  @brief  Iterates through all members, without actually touching the index.
      */
