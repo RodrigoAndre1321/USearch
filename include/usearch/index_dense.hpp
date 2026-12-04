@@ -2247,7 +2247,7 @@ class index_dense_gt {
 
     template <typename scalar_at, typename predicate_at>
     search_result_t search_(scalar_at const* vector, std::size_t wanted, predicate_at&& predicate, std::size_t thread,
-                            bool exact, cast_punned_t const& cast, bool use_ABS = false, double gamma = 0.0 ) const {
+                            bool exact, cast_punned_t const& cast, bool usar_ABS = false, double gamma = 0.0 ) const {
 
         // Cast the vector, if needed for compatibility with `metric_`
         thread_lock_t lock = thread_lock_(thread);
@@ -2265,7 +2265,7 @@ class index_dense_gt {
         search_config.thread = lock.thread_id;
         search_config.expansion = config_.expansion_search;
         search_config.exact = exact;
-        search_config.use_ABS = use_ABS;
+        search_config.usar_ABS = usar_ABS;
         search_config.gamma = gamma;
         vector_key_t free_key_copy = free_key_;
         if (std::is_same<typename std::decay<predicate_at>::type, dummy_predicate_t>::value) {

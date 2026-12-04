@@ -1733,12 +1733,8 @@ struct index_search_config_t {
 
     /// @brief Optional thread identifier for multi-threaded construction.
     std::size_t thread = 0;
-
-    /// @brief Brute-forces exhaustive search over all entries in the index.
     bool exact = false;
-    /// @brief variable utilizada para indicar si se debe usar ABS en la busqueda
-    bool use_ABS = false;
-    /// @brief variable gamma segun el paper de ABS para controlar el umbral adaptivo de busqueda
+    bool usar_ABS = false;
     double gamma = 0.0;
 };
 
@@ -3506,7 +3502,7 @@ class index_gt {
         }
         else
         {
-            if(config.use_ABS){
+            if(config.usar_ABS){
                 double factor = (config.gamma + 1.0) * (config.gamma + 1.0);
                 if (!std::isfinite(config.gamma) || config.gamma < 0.0 || !std::isfinite(factor) ) {
                     return result.failed("Error en la configuracion de Gamma");
@@ -3518,7 +3514,7 @@ class index_gt {
 
             if (!next.reserve(expansion))
                 return result.failed("Out of memory!");
-            if(config.use_ABS){
+            if(config.usar_ABS){
                 if(!top.reserve(wanted)){
                     return result.failed("Out of memory!");
                 }
@@ -3529,9 +3525,9 @@ class index_gt {
 
             compressed_slot_t closest_slot = search_for_one_(
                 query, metric, prefetch, static_cast<compressed_slot_t>(entry_slot_), max_level_, 0, context);
-            if(config.use_ABS){
+            if(config.usar_ABS){
                 //verificacion si gamma es valido
-                if(!search_to_find_in_base_ABS_(query, metric, predicate, prefetch, closest_slot, wanted, config.gamma, context)){
+                if(!busqueda_ABS(query, metric, predicate, prefetch, closest_slot, wanted, config.gamma, context)){
                     return result.failed("Fallo en la busqueda ABS, insufficient memory");
                 }
             }
@@ -4814,11 +4810,8 @@ class index_gt {
 
         return true;
     }
-    //  Mi nueva funcion de encontrar en la capa base pero ahora con ABS
     template <typename value_at,typename metric_at,typename predicate_at,typename prefetch_at>
-    bool search_to_find_in_base_ABS_(                                                              
-        value_at&& query, metric_at&& metric, predicate_at&& predicate, prefetch_at&& prefetch, 
-        compressed_slot_t start_slot, std::size_t k, double gamma, context_t& context) const usearch_noexcept_m 
+    bool busqueda_ABS(value_at&& consulta, metric_at&& metrica, predicate_at&& predicado, prefetch_at&& prefetch, compressed_slot_t nodo_entrada, std::size_t k, double gamma, context_t& context) const usearch_noexcept_m 
         {
             if(k == 0 || !std::isfinite(gamma) || gamma < 0.0){
                 return false;
@@ -4827,28 +4820,28 @@ class index_gt {
             if(!std::isfinite(factor_adaptativo)){
                 return false;
             }
-            visits_hash_set_t& visits = context.visits;
-            next_candidates_t& next = context.next_candidates; // pop min, push
-            top_candidates_t& top = context.top_candidates;    // pop max, push
-            std::size_t const top_limit = k;
-            visits.clear();
-            next.clear();
+            visits_hash_set_t& visitados = context.visits;
+            next_candidates_t& siguiente = context.next_candidates;
+            top_candidates_t& top = context.top_candidates;
+            std::size_t const limiteTop = k;
+            visitados.clear();
+            siguiente.clear();
             top.clear();
-            if (!visits.reserve(config_.connectivity_base + 1u)){
+            if (!visitados.reserve(config_.connectivity_base + 1u)){
                 return false;
             }
-            if(!next.reserve(1)) return false;
+            if(!siguiente.reserve(1)) return false;
             if(!top.reserve(k)) return false;
-            if(!is_dummy<prefetch_at>()) prefetch(citerator_at(start_slot), citerator_at(start_slot) + 1);
-            distance_t distancia = context.measure(query, citerator_at(start_slot), metric);
-            next.insert_reserved({-distancia, start_slot});
-            visits.set(start_slot);
-            if (is_dummy<predicate_at>() || predicate(member_cref_t{node_at_(start_slot).ckey(), start_slot})) {
-                top.insert_reserved({distancia, start_slot});
+            if(!is_dummy<prefetch_at>()) prefetch(citerator_at(nodo_entrada), citerator_at(nodo_entrada) + 1);
+            distance_t distancia = context.measure(consulta, citerator_at(nodo_entrada), metrica);
+            siguiente.insert_reserved({-distancia, nodo_entrada});
+            visitados.set(nodo_entrada);
+            if (is_dummy<predicate_at>() || predicado(member_cref_t{node_at_(nodo_entrada).ckey(), nodo_entrada})) {
+                top.insert_reserved({distancia, nodo_entrada});
             }
-            while(!next.empty())
+            while(!siguiente.empty())
             {
-                candidate_t candidato = next.top();
+                candidate_t candidato = siguiente.top();
                 distance_t distancia_candidato = -candidato.distance;
                 if( top.size() == k )
                 {
@@ -4856,22 +4849,20 @@ class index_gt {
                     double umbral = factor_adaptativo * distancia_K;
                     if(static_cast<double>(distancia_candidato) > umbral) break;
                 }
-                next.pop();
+                siguiente.pop();
                 context.iteration_cycles++;
-                neighbors_ref_t candidate_neighbors = neighbors_base_(node_at_(candidato.slot));
+                neighbors_ref_t vecinos_candidato = neighbors_base_(node_at_(candidato.slot));
                 if (!is_dummy<prefetch_at>()) {
-                    candidates_range_t missing_candidates{*this, candidate_neighbors, visits};
-                    prefetch(missing_candidates.begin(), missing_candidates.end());
+                    candidates_range_t candidatosFaltantes{*this, vecinos_candidato, visitados};
+                    prefetch(candidatosFaltantes.begin(), candidatosFaltantes.end());
                 }
-                // Assume the worst-case when reserving memory
-                if (!visits.reserve(visits.size() + candidate_neighbors.size())){
+                if (!visitados.reserve(visitados.size() + vecinos_candidato.size())){
                     return false;
                 }
-                for (compressed_slot_t successor_slot : candidate_neighbors) 
+                for (compressed_slot_t nodo_sucesor : vecinos_candidato) 
                 {
-
-                    if (visits.set(successor_slot)) continue;
-                    distance_t sucesor_distancia = context.measure(query, citerator_at(successor_slot), metric);
+                    if (visitados.set(nodo_sucesor)) continue;
+                    distance_t sucesor_distancia = context.measure(consulta, citerator_at(nodo_sucesor), metrica);
                     bool sePuede = top.size() < k;
                     if(!sePuede){
                         distance_t distancia_K = top.top().distance;
@@ -4880,11 +4871,11 @@ class index_gt {
                     }
                     if(sePuede)
                     {
-                        if(!next.insert({-sucesor_distancia, successor_slot})){
+                        if(!siguiente.insert({-sucesor_distancia, nodo_sucesor})){
                             return false;
                         }
-                        if (is_dummy<predicate_at>() || predicate(member_cref_t{node_at_(successor_slot).ckey(), successor_slot})) {
-                            top.insert({sucesor_distancia, successor_slot}, top_limit);
+                        if (is_dummy<predicate_at>() || predicado(member_cref_t{node_at_(nodo_sucesor).ckey(), nodo_sucesor})) {
+                            top.insert({sucesor_distancia, nodo_sucesor}, limiteTop);
                         }
                     }
                 }
