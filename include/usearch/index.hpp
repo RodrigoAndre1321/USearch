@@ -4790,7 +4790,7 @@ class index_gt {
         return true;
     }
     template <typename value_at,typename metric_at,typename predicate_at,typename prefetch_at>
-    bool busqueda_ABS(value_at&& consulta, metric_at&& metrica, predicate_at&& predicado, prefetch_at&& prefetch, compressed_slot_t nodo_entrada, std::size_t k, double gamma, context_t& context) const usearch_noexcept_m 
+    bool busqueda_ABS(value_at&& consulta, metric_at&&  metrica,  predicate_at&& predicado,  prefetch_at&& prefetch, compressed_slot_t nodo_entrada , std::size_t k, double gamma, context_t& context) const usearch_noexcept_m
         {
             if(k == 0 || !std::isfinite(gamma) || gamma < 0.0){
                 return false;
